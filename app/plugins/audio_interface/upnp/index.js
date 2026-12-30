@@ -36,34 +36,57 @@ UpnpInterface.prototype.onVolumioStart = function () {
   self.server = net.createServer(function (socket) {
     socket.setEncoding('utf8');
 
+    var serviceSocket = new net.Socket();
+    var writeQueue = [];
+    var writeScheduled = false;
+
+    function flushWriteQueue () {
+      if (writeScheduled || writeQueue.length === 0) {
+        return;
+      }
+
+      var item = writeQueue.shift();
+      var writeNow = function () {
+        try {
+          serviceSocket.write(item.msg);
+        } catch (e) {
+          console.log('Upnp client error: ' + e);
+        }
+        writeScheduled = false;
+        flushWriteQueue();
+      };
+
+      if (item.delay > 0) {
+        writeScheduled = true;
+        setTimeout(writeNow, item.delay);
+      } else {
+        writeNow();
+      }
+    }
+
     socket.on('data', function (msg) {
       var message = msg.toString();
+      var delay = 0;
+
       // console.log('Upnp client: '+message );
       if (message.indexOf('addid') !== -1) {
         self.logger.info('Starting UPNP Playback');
         self.prepareUpnpPlayback();
-
-        setTimeout(function () {
-          serviceSocket.write(msg);
-        }, 500);
+        delay = 500;
       } else if (message.indexOf('clear') !== -1) {
         self.clearQueue();
-        setTimeout(function () {
-          serviceSocket.write(msg);
-        }, 300);
-      } else {
-        try {
-          serviceSocket.write(msg);
-        } catch (e) {
-          console.log('Upnp client error: ' + e);
-        }
+        delay = 300;
       }
+
+      // Keep the original command order: buffering later commands behind a
+      // delayed one avoids desynchronizing upmpdcli's MPD response stream.
+      writeQueue.push({msg: msg, delay: delay});
+      flushWriteQueue();
     });
     socket.on('error', function (error) {
       console.log('Upnp client error: ' + error);
     });
 
-    var serviceSocket = new net.Socket();
     serviceSocket.connect(parseInt(remoteport), remoteaddr, function () {
     });
     serviceSocket.on('data', function (data) {
@@ -110,6 +133,8 @@ UpnpInterface.prototype.getCurrentIP = function () {
 UpnpInterface.prototype.onStop = function () {
   var self = this;
   var defer = libQ.defer();
+
+  self.stopUpnpStatePolling();
 
   exec('/usr/bin/sudo /bin/systemctl stop upmpdcli.service', function (error, stdout, stderr) {
     if (error) {
@@ -260,6 +285,43 @@ UpnpInterface.prototype.prepareUpnpPlayback = function () {
   }
 
   this.commandRouter.stateMachine.setConsumeUpdateService('mpd', false, true);
+  self.startUpnpStatePolling();
+};
+
+UpnpInterface.prototype.startUpnpStatePolling = function () {
+  var self = this;
+
+  if (self.upnpStatePoll) {
+    clearInterval(self.upnpStatePoll);
+  }
+
+  self.upnpStatePoll = setInterval(function () {
+    if (!self.commandRouter.stateMachine.isConsume || !self.commandRouter.stateMachine.isUpnp) {
+      clearInterval(self.upnpStatePoll);
+      self.upnpStatePoll = null;
+      return;
+    }
+
+    var mpdPlugin = self.commandRouter.pluginManager.getPlugin('music_service', 'mpd');
+    if (mpdPlugin && typeof mpdPlugin.getState === 'function') {
+      mpdPlugin.getState()
+        .then(function (state) {
+          if (state) {
+            return self.commandRouter.servicePushState(state, 'mpd');
+          }
+        })
+        .fail(function (err) {
+          self.logger.error('Error polling UPnP state: ' + err);
+        });
+    }
+  }, 1000);
+};
+
+UpnpInterface.prototype.stopUpnpStatePolling = function () {
+  if (this.upnpStatePoll) {
+    clearInterval(this.upnpStatePoll);
+    this.upnpStatePoll = null;
+  }
 };
 
 UpnpInterface.prototype.startUpnpPlayback = function () {
@@ -274,6 +336,7 @@ UpnpInterface.prototype.stopUpnpPlayback = function () {
   var self = this;
 
   self.logger.info('Stopping playback through UPNP');
+  self.stopUpnpStatePolling();
   if (this.commandRouter.stateMachine.isConsume) {
     self.logger.info('Stopping service currently in playback since Volumio is in Consume mode');
     self.commandRouter.volumioStop();
@@ -285,6 +348,7 @@ UpnpInterface.prototype.clearQueue = function () {
   var self = this;
 
   self.logger.info('Clearing queue after UPNP request');
+  self.stopUpnpStatePolling();
   if (self.commandRouter.stateMachine.isVolatile) {
     self.commandRouter.stateMachine.unSetVolatile();
   }

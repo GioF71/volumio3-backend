@@ -138,7 +138,7 @@ CoreStateMachine.prototype.getState = function () {
         albumart: this.consumeState.albumart,
         uri: this.consumeState.uri,
         trackType: this.consumeState.trackType,
-        seek: this.currentSeek,
+        seek: (this.consumeState.seek !== undefined && this.consumeState.seek !== null) ? this.consumeState.seek : this.currentSeek,
         duration: this.consumeState.duration,
         samplerate: this.consumeState.samplerate,
         bitdepth: this.consumeState.bitdepth,
@@ -152,7 +152,7 @@ CoreStateMachine.prototype.getState = function () {
         dbVolume: this.currentDbVolume,
         mute: this.currentMute,
         disableVolumeControl: this.currentDisableVolumeControl,
-        disableUiControls: this.isUpnp ? true : undefined,
+        disableUiControls: false,
         stream: this.consumeState.stream,
         updatedb: this.currentUpdate,
         volatile: false,
@@ -718,6 +718,10 @@ CoreStateMachine.prototype.syncState = function (stateService, sService) {
             service: stateService.service
           };
         }
+
+        if (stateService.seek !== undefined && stateService.seek !== null) {
+          this.currentSeek = stateService.seek;
+        }
       } else {
         // checking if prefetch has been done. In that case the update is sent elsewhere
         if (this.askedForPrefetch == false) {
@@ -990,6 +994,14 @@ CoreStateMachine.prototype.play = function (index) {
   //	self.currentPosition=index;
   // }
 
+  if (this.isConsume && this.currentStatus === 'pause' && index === undefined) {
+    var consumeService = this.consumeUpdateService || (this.consumeState && this.consumeState.service);
+    var consumePlugin = consumeService ? this.commandRouter.pluginManager.getPlugin('music_service', consumeService) : undefined;
+    if (consumePlugin && typeof consumePlugin.resume === 'function') {
+      return consumePlugin.resume();
+    }
+  }
+
   return self.setConsumeUpdateService(undefined)
     .then(function () {
       if (self.currentPosition == null || self.currentPosition === undefined) {
@@ -1069,7 +1081,35 @@ CoreStateMachine.prototype.seek = function (position) {
   this.commandRouter.pushConsoleMessage('CoreStateMachine::seek');
 
   // self.setConsumeUpdateService(undefined);
-  if (this.isVolatile) {
+  if (this.isConsume) {
+    var consumeService = this.consumeUpdateService;
+    var consumePlugin = this.commandRouter.pluginManager.getPlugin('music_service', consumeService);
+    var consumeState = this.getState();
+    var consumeCurPos = (consumeState && consumeState.seek) ? consumeState.seek : 0;
+    var consumeTarget;
+
+    if (position == '+') {
+      consumeTarget = consumeCurPos + 10000;
+    } else if (position == '-') {
+      consumeTarget = Math.max(0, consumeCurPos - 10000);
+    } else {
+      consumeTarget = position * 1000;
+    }
+
+    this.currentSeek = consumeTarget;
+    if (this.consumeState) {
+      this.consumeState.seek = consumeTarget;
+    }
+
+    if (consumePlugin && typeof consumePlugin.seek === 'function') {
+      consumePlugin.seek(consumeTarget);
+    } else {
+      this.commandRouter.pushConsoleMessage('WARNING: No seek method for consume plugin ' + consumeService);
+    }
+
+    this.startPlaybackTimer(consumeTarget);
+    this.pushState().fail(this.pushError.bind(this));
+  } else if (this.isVolatile) {
     if (position == '+') {
       var curPos = this.getState().seek;
       var thisPlugin = this.commandRouter.pluginManager.getPlugin('music_service', this.volatileService);
@@ -1216,6 +1256,12 @@ CoreStateMachine.prototype.servicePause = function () {
   this.commandRouter.pushConsoleMessage('CoreStateMachine::servicePause');
   if (this.isVolatile) {
     return this.commandRouter.servicePause(this.volatileService);
+  } else if (this.isConsume) {
+    var consumeService = this.consumeUpdateService || (this.consumeState && this.consumeState.service);
+    if (consumeService) {
+      return this.commandRouter.servicePause(consumeService);
+    }
+    this.commandRouter.pushConsoleMessage('Error: no consume service to pause');
   } else {
     var trackBlock = this.getTrack(this.currentPosition);
     if (trackBlock != undefined && trackBlock.service != undefined) {
