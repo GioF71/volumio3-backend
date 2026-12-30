@@ -138,6 +138,9 @@ CoreStateMachine.prototype.getState = function () {
         albumart: this.consumeState.albumart,
         uri: this.consumeState.uri,
         trackType: this.consumeState.trackType,
+        // Consume mode (used by UPnP playback) receives position updates in
+        // consumeState, while currentSeek is not advanced by MPD events in
+        // this mode. Prefer consumeState.seek so clients see the real position.
         seek: (this.consumeState.seek !== undefined && this.consumeState.seek !== null) ? this.consumeState.seek : this.currentSeek,
         duration: this.consumeState.duration,
         samplerate: this.consumeState.samplerate,
@@ -152,6 +155,9 @@ CoreStateMachine.prototype.getState = function () {
         dbVolume: this.currentDbVolume,
         mute: this.currentMute,
         disableVolumeControl: this.currentDisableVolumeControl,
+        // UPnP playback uses consume mode, but its seek/pause/resume commands
+        // are forwarded to MPD. Keep the UI controls enabled so users can
+        // control playback started by an external UPnP control point.
         disableUiControls: false,
         stream: this.consumeState.stream,
         updatedb: this.currentUpdate,
@@ -719,6 +725,8 @@ CoreStateMachine.prototype.syncState = function (stateService, sService) {
           };
         }
 
+        // Keep currentSeek in sync as well; pause/resume and other consume
+        // state paths read it when building or restoring the consume state.
         if (stateService.seek !== undefined && stateService.seek !== null) {
           this.currentSeek = stateService.seek;
         }
@@ -994,6 +1002,9 @@ CoreStateMachine.prototype.play = function (index) {
   //	self.currentPosition=index;
   // }
 
+  // When Volumio is paused during consume/UPnP playback, the normal play()
+  // flow would clear consume mode and look for a track in Volumio's queue,
+  // which is empty for UPnP sessions. Resume the consume service directly.
   if (this.isConsume && this.currentStatus === 'pause' && index === undefined) {
     var consumeService = this.consumeUpdateService || (this.consumeState && this.consumeState.service);
     var consumePlugin = consumeService ? this.commandRouter.pluginManager.getPlugin('music_service', consumeService) : undefined;
@@ -1081,6 +1092,11 @@ CoreStateMachine.prototype.seek = function (position) {
   this.commandRouter.pushConsoleMessage('CoreStateMachine::seek');
 
   // self.setConsumeUpdateService(undefined);
+  // Consume mode is used by external sources such as the UPnP renderer.
+  // Volumio's play queue is empty in this mode, so the trackBlock lookup in
+  // the normal path cannot resolve a playback plugin. Forward the seek
+  // request to the consume update service (MPD for UPnP) instead, and update
+  // the exposed position immediately before pushing state to clients.
   if (this.isConsume) {
     var consumeService = this.consumeUpdateService;
     var consumePlugin = this.commandRouter.pluginManager.getPlugin('music_service', consumeService);
@@ -1088,6 +1104,8 @@ CoreStateMachine.prototype.seek = function (position) {
     var consumeCurPos = (consumeState && consumeState.seek) ? consumeState.seek : 0;
     var consumeTarget;
 
+    // The websocket API passes an absolute position in seconds; '+'/'-' are
+    // relative commands used by the UI. Internally all positions are in ms.
     if (position == '+') {
       consumeTarget = consumeCurPos + 10000;
     } else if (position == '-') {
@@ -1257,6 +1275,8 @@ CoreStateMachine.prototype.servicePause = function () {
   if (this.isVolatile) {
     return this.commandRouter.servicePause(this.volatileService);
   } else if (this.isConsume) {
+    // In consume mode there is no Volumio queue entry to resolve the service
+    // from; send the pause command to the consume update service (MPD).
     var consumeService = this.consumeUpdateService || (this.consumeState && this.consumeState.service);
     if (consumeService) {
       return this.commandRouter.servicePause(consumeService);

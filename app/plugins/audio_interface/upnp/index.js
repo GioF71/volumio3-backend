@@ -24,6 +24,11 @@ UpnpInterface.prototype.onVolumioStart = function () {
   var self = this;
 
   self.context.coreCommand.pushConsoleMessage('[' + Date.now() + '] Starting Upmpd Daemon');
+  // If upmpdcli already has a config, this is a Volumio backend restart
+  // rather than a fresh boot. Restarting the Volumio backend closes the old
+  // MPD proxy connections, and upmpdcli can remain stuck with stale sockets
+  // until restarted. Kick off a non-blocking restart so it reconnects to the
+  // fresh proxy. On first boot the config is written later by startUpmpdcli().
   if (fs.existsSync('/tmp/upmpdcli.conf')) {
     exec('/usr/bin/sudo /bin/systemctl restart --no-block upmpdcli.service', function (error) {
       if (error) {
@@ -44,6 +49,11 @@ UpnpInterface.prototype.onVolumioStart = function () {
     socket.setEncoding('utf8');
 
     var serviceSocket = new net.Socket();
+    // Queue MPD commands per connection. Some commands (addid/clear) are
+    // delayed to let Volumio update its state machine; forwarding later
+    // commands ahead of them would reorder MPD requests and responses and
+    // desynchronize upmpdcli's persistent MPD connection (which caused
+    // frozen elapsed time and broken control-point commands).
     var writeQueue = [];
     var writeScheduled = false;
 
@@ -78,13 +88,22 @@ UpnpInterface.prototype.onVolumioStart = function () {
 
       // console.log('Upnp client: '+message );
       if (message.indexOf('addid') !== -1) {
+        // Only switch Volumio into UPnP consume mode and apply the startup
+        // delay for a new session. While a session is already active, send
+        // addid immediately so appending/queuing tracks from the control
+        // point is not slowed down by 500ms per track.
         if (!self.upnpSessionActive || !stateMachine.isConsume || !stateMachine.isUpnp) {
           self.logger.info('Starting UPNP Playback');
           self.prepareUpnpPlayback();
           self.upnpSessionActive = true;
+          // Give Volumio time to stop any previous service and enter consume
+          // mode before MPD processes the new playlist entry.
           delay = 500;
         }
       } else if (message.indexOf('clear') !== -1) {
+        // Mark the session as inactive so the next addid runs
+        // prepareUpnpPlayback() and delays again. Delay clear as well so the
+        // asynchronous Volumio queue cleanup stays in step with MPD.
         self.upnpSessionActive = false;
         self.clearQueue();
         delay = 300;
@@ -146,6 +165,8 @@ UpnpInterface.prototype.onStop = function () {
   var self = this;
   var defer = libQ.defer();
 
+  // Ensure the session flag and periodic state polling are cleaned up when
+  // the plugin is stopped.
   self.upnpSessionActive = false;
   self.stopUpnpStatePolling();
 
@@ -301,6 +322,10 @@ UpnpInterface.prototype.prepareUpnpPlayback = function () {
   self.startUpnpStatePolling();
 };
 
+// MPD only emits events when its state changes (play/pause/stop/seek), not
+// continuously. During UPnP playback Volumio has no local playback timer
+// updating consumeState.seek, so poll MPD once per second while the UPnP
+// consume session is active and push fresh position/duration to clients.
 UpnpInterface.prototype.startUpnpStatePolling = function () {
   var self = this;
 
@@ -309,6 +334,7 @@ UpnpInterface.prototype.startUpnpStatePolling = function () {
   }
 
   self.upnpStatePoll = setInterval(function () {
+    // Stop polling automatically once UPnP/consume mode is no longer active.
     if (!self.commandRouter.stateMachine.isConsume || !self.commandRouter.stateMachine.isUpnp) {
       clearInterval(self.upnpStatePoll);
       self.upnpStatePoll = null;
@@ -349,6 +375,8 @@ UpnpInterface.prototype.stopUpnpPlayback = function () {
   var self = this;
 
   self.logger.info('Stopping playback through UPNP');
+  // Require the next addid to reinitialise the session, and stop pushing
+  // periodic state updates.
   self.upnpSessionActive = false;
   self.stopUpnpStatePolling();
   if (this.commandRouter.stateMachine.isConsume) {
@@ -362,6 +390,8 @@ UpnpInterface.prototype.clearQueue = function () {
   var self = this;
 
   self.logger.info('Clearing queue after UPNP request');
+  // The session is ending; stop periodic state polling. A subsequent addid
+  // will restart it through prepareUpnpPlayback().
   self.stopUpnpStatePolling();
   if (self.commandRouter.stateMachine.isVolatile) {
     self.commandRouter.stateMachine.unSetVolatile();
