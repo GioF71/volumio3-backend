@@ -67,13 +67,18 @@ UpnpInterface.prototype.onVolumioStart = function () {
     socket.on('data', function (msg) {
       var message = msg.toString();
       var delay = 0;
+      var stateMachine = self.commandRouter.stateMachine;
 
       // console.log('Upnp client: '+message );
       if (message.indexOf('addid') !== -1) {
-        self.logger.info('Starting UPNP Playback');
-        self.prepareUpnpPlayback();
-        delay = 500;
+        if (!self.upnpSessionActive || !stateMachine.isConsume || !stateMachine.isUpnp) {
+          self.logger.info('Starting UPNP Playback');
+          self.prepareUpnpPlayback();
+          self.upnpSessionActive = true;
+          delay = 500;
+        }
       } else if (message.indexOf('clear') !== -1) {
+        self.upnpSessionActive = false;
         self.clearQueue();
         delay = 300;
       }
@@ -134,6 +139,7 @@ UpnpInterface.prototype.onStop = function () {
   var self = this;
   var defer = libQ.defer();
 
+  self.upnpSessionActive = false;
   self.stopUpnpStatePolling();
 
   exec('/usr/bin/sudo /bin/systemctl stop upmpdcli.service', function (error, stdout, stderr) {
@@ -336,6 +342,7 @@ UpnpInterface.prototype.stopUpnpPlayback = function () {
   var self = this;
 
   self.logger.info('Stopping playback through UPNP');
+  self.upnpSessionActive = false;
   self.stopUpnpStatePolling();
   if (this.commandRouter.stateMachine.isConsume) {
     self.logger.info('Stopping service currently in playback since Volumio is in Consume mode');
