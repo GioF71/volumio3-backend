@@ -24,6 +24,13 @@ UpnpInterface.prototype.onVolumioStart = function () {
   var self = this;
 
   self.context.coreCommand.pushConsoleMessage('[' + Date.now() + '] Starting Upmpd Daemon');
+  if (fs.existsSync('/tmp/upmpdcli.conf')) {
+    exec('/usr/bin/sudo /bin/systemctl restart --no-block upmpdcli.service', function (error) {
+      if (error) {
+        self.logger.error('Cannot restart upmpdcli: ' + error);
+      }
+    });
+  }
   self.startUpmpdcli();
 
   var boundMethod = self.onPlayerNameChanged.bind(self);
